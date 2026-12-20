@@ -1,0 +1,6 @@
+services:
+  - type: web
+    name: becoming
+    runtime: static
+    buildCommand: ""
+    staticPublishPath: .
