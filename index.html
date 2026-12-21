@@ -157,6 +157,7 @@ dialog { width: min(760px, calc(100vw - 2rem)); max-height: calc(100dvh - 2rem);
   .image-grid { columns: 2 130px; } dialog { padding: 1.1rem; } .boards { grid-template-columns: 1fr 1fr; gap: 1rem; } .board-open { height: 140px; } .board-open canvas { max-height: 116px; }
 }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
+#tabBody .add-all { width: 100%; } #tabBody .add-all + .note { margin: .4rem 0 .9rem; }
 </style>
 </head>
 <body>
@@ -440,7 +441,7 @@ dialog { width: min(760px, calc(100vw - 2rem)); max-height: calc(100dvh - 2rem);
 </script>
   <script>
 /* templates.js: each template turns a board's content into positioned elements, for any format.
-   Whatever a template leaves out stays available in the editor's Add panel. */
+   Every template places every image, word and goal, except those the user took off the board. */
 (function (B) {
   'use strict';
 
@@ -473,19 +474,23 @@ dialog { width: min(760px, calc(100vw - 2rem)); max-height: calc(100dvh - 2rem);
     while (i + j < n) (j >= c.length || (i < a.length && i * c.length <= j * a.length)) ? out.push(a[i++]) : out.push(c[j++]);
     return out;
   };
+  const texts = (words, goals) => interleave(
+    words.map((w) => ({ kind: 'word', id: w.id, len: w.text.length })), goals.map((g) => ({ kind: 'goal', id: g.id, len: g.title.length })));
   const imageTile = (i) => ({ kind: 'image', id: i.id, ar: Math.min(1.7, Math.max(0.66, i.w / i.h)) });
-  const textTiles = (c, words, goals) => interleave(
-    c.words.slice(0, words).map((w) => ({ kind: 'word', id: w.id, ar: 1.15, font: 'display' })),
-    c.goals.slice(0, goals).map((g) => ({ kind: 'goal', id: g.id, ar: 1.15, font: 'body' }))
-  ).map((t, i) => Object.assign(t, { bg: TILE[i % 3][0], color: TILE[i % 3][1] }));
+  const textTiles = (c) => texts(c.words, c.goals).map((t, i) => Object.assign(t, {
+    ar: Math.min(2, Math.max(1.15, 0.8 + t.len / 70)), // longer text gets a wider tile
+    font: t.kind === 'word' ? 'display' : 'body', bg: TILE[i % 3][0], color: TILE[i % 3][1]
+  }));
 
   /* Pack tiles into full-width rows, choosing the row count whose natural height is closest to the space. */
   function rows(tiles, x, y, w, h, gap) {
     const n = tiles.length;
     if (!n) return [];
+    if (n > 30) gap *= 0.6;
+    const total = tiles.reduce((s, t) => s + t.ar, 0);
     let best = null;
     for (let r = 1; r <= n; r++) {
-      const total = tiles.reduce((s, t) => s + t.ar, 0), split = [];
+      const split = [];
       let row = [], sum = 0, used = 0;
       tiles.forEach((t, i) => {
         row.push(t); sum += t.ar;
@@ -496,7 +501,7 @@ dialog { width: min(760px, calc(100vw - 2rem)); max-height: calc(100dvh - 2rem);
       const heights = split.map((q) => (w - gap * (q.length - 1)) / q.reduce((s, t) => s + t.ar, 0));
       const natural = heights.reduce((s, v) => s + v, 0), space = h - gap * (split.length - 1);
       const miss = Math.abs(Math.log(natural / space));
-      if (space > 0 && (!best || miss < best.miss)) best = { split, heights, k: space / natural, miss };
+      if (space > 0 && natural > 0 && (!best || miss < best.miss)) best = { split, heights, k: space / natural, miss };
     }
     const out = []; let yy = y;
     best.split.forEach((q, i) => {
@@ -511,44 +516,86 @@ dialog { width: min(760px, calc(100vw - 2rem)); max-height: calc(100dvh - 2rem);
     ? make('image', 'image', t.id, x, y, w, h, more)
     : make('text', t.kind, t.id, x, y, w, h, Object.assign({ box: true, bg: t.bg, color: t.color, font: t.font, size: 46 }, more));
 
+  /* Set any number of texts in a region: try each column count and keep the one that allows the largest type. */
+  function flow(b, items, x, y, w, h, o) {
+    const n = items.length;
+    if (!n) return [];
+    const opt = Object.assign({ max: 30, word: 1.3, cols: 6, align: 'center', color: 'ink', wordColor: 'ink' }, o);
+    const fontOf = (t) => (t.kind === 'word' ? 'display' : 'body'), textOf = (t) => B.elementText(b, { ref: t });
+    let best = null;
+    for (let c = 1; c <= Math.min(n, opt.cols); c++) {
+      const r = Math.ceil(n / c), gap = c > 1 ? w * 0.03 : 0, cw = (w - gap * (c - 1)) / c, rh = Math.min(h / r, opt.max * 4.2);
+      const sizes = items.map((t) => B.fitSize(b, textOf(t), fontOf(t), cw, rh * 0.84, opt.max * (t.kind === 'word' ? opt.word : 1), 7));
+      const score = Math.min(...sizes.map((s, i) => s / (items[i].kind === 'word' ? opt.word : 1)));
+      if (!best || score > best.score * 1.03) best = { c, r, gap, cw, rh, score };
+    }
+    const top = opt.align === 'left' ? y : y + (h - best.rh * best.r) / 2;
+    return items.map((t, i) => {
+      const row = Math.floor(i / best.c), inRow = row === best.r - 1 ? n - best.c * row : best.c;
+      const shift = opt.align === 'center' ? (best.c - inRow) * (best.cw + best.gap) / 2 : 0; // centre a short last row
+      const el = make('text', t.kind, t.id, x + shift + (i % best.c) * (best.cw + best.gap), 0, best.cw, 10,
+        { font: fontOf(t), align: opt.align, color: t.kind === 'word' ? opt.wordColor : opt.color });
+      el.size = best.score * (t.kind === 'word' ? opt.word : 1); // one shared size reads as one list
+      B.layoutText(b, el);
+      el.y = top + row * best.rh + (best.rh - el.h) / 2;
+      return el;
+    });
+  }
+
+  /* Rows of arched images, standing on a shared baseline. */
+  function arches(images, x, y, w, h, gap, uneven) {
+    const n = images.length, ratio = 0.72;
+    if (!n) return [];
+    let best = null;
+    for (let r = 1; r <= n; r++) {
+      const c = Math.ceil(n / r), rh = (h - gap * (r - 1)) / r, iw = Math.min(rh * ratio, (w - gap * (c - 1)) / c);
+      if (rh > 0 && (!best || iw > best.iw)) best = { c, rh, iw };
+    }
+    const tall = [1, 0.86, 0.94, 0.8, 0.9, 0.84], ih = Math.min(best.rh, best.iw * (uneven ? 3 : 1.5)), r = Math.ceil(n / best.c);
+    const top = y + (h - ih * r - gap * (r - 1)) / 2;
+    return images.map((im, i) => {
+      const row = Math.floor(i / best.c), inRow = row === r - 1 ? n - best.c * row : best.c;
+      const left = x + (w - best.iw * inRow - gap * (inRow - 1)) / 2, eh = ih * (uneven ? tall[i % 6] : 1);
+      return make('image', 'image', im.id, left + (i % best.c) * (best.iw + gap), top + row * (ih + gap) + ih - eh, best.iw, eh, { frame: 'arch' });
+    });
+  }
+
+  /* ---------- The six layouts. Each one places every image, goal and set of words. ---------- */
   function gallery(b, W, H) {
     const c = content(b), m = W * 0.045, head = H * 0.13;
     return [
       text(b, 'title', '', m, m * 0.8, W - m * 2, head, W * 0.06),
-      ...rows(interleave(c.images.slice(0, 12).map(imageTile), textTiles(c, 5, 5)), m, m * 1.3 + head, W - m * 2, H - head - m * 2.3, W * 0.012).map((r) => place(r))
+      ...rows(interleave(c.images.map(imageTile), textTiles(c)), m, m * 1.3 + head, W - m * 2, H - head - m * 2.3, W * 0.012).map((r) => place(r))
     ];
   }
 
   function editorial(b, W, H) {
-    const c = content(b), wide = W > H, hero = c.images[0], m = W * 0.05, out = [];
-    const hw = wide ? W * 0.42 : W, hh = wide ? H : H * 0.4;
+    const c = content(b), wide = W > H, hero = c.images[0], m = W * 0.05, out = [], words = c.words.slice();
+    const busy = words.length + c.goals.length + c.images.length > 24;
+    const hw = wide ? W * (busy ? 0.3 : 0.4) : W, hh = wide ? H : H * (busy ? 0.24 : 0.34);
     const x = wide ? hw + m : m, w = W - x - m, y0 = wide ? m : hh + m * 0.8, h = H - y0 - m;
-    const words = c.words.slice();
     if (hero) out.push(make('image', 'image', hero.id, 0, 0, hw, hh));
-    else if (words.length) { const q = words.shift(); out.push(make('text', 'word', q.id, 0, 0, hw, hh, { box: true, bg: 'accent', color: 'bg', size: 84 })); }
-    const L = { align: 'left' }, rest = c.images.slice(1, 5);
-    const th = h * (wide ? 0.24 : 0.2);
-    out.push(text(b, 'title', '', x, y0, w, th, W * (wide ? 0.06 : 0.085), L));
-    let y = y0 + th + h * 0.02;
-    const list = interleave(words.slice(0, 2).map((v) => ['word', v.id]), c.goals.slice(0, 5).map((g) => ['goal', g.id]));
-    const listH = rest.length ? h * 0.44 : h * 0.74, each = list.length ? Math.min(h * 0.15, listH / list.length) : 0;
-    list.forEach(([kind, id]) => {
-      out.push(text(b, kind, id, x, y, w, each * 0.84, kind === 'word' ? 38 : 27, { align: 'left', font: kind === 'word' ? 'display' : 'body', color: kind === 'word' ? 'accent' : 'ink' }));
-      y += each;
-    });
-    if (rest.length) out.push(...rows(rest.map(imageTile), x, y + h * 0.03, w, y0 + h - y - h * 0.03, W * 0.012).map((r) => place(r)));
+    else if (words.length) out.push(make('text', 'word', words.shift().id, 0, 0, hw, hh, { box: true, bg: 'accent', color: 'bg', size: 84 }));
+    const th = h * 0.2, gap = h * 0.03, rest = c.images.slice(1), list = texts(words, c.goals);
+    out.push(text(b, 'title', '', x, y0, w, th, W * (wide ? 0.06 : 0.085), { align: 'left' }));
+    const room = h - th - gap * 2, y = y0 + th + gap;
+    // share the space by how much there is of each
+    const share = !rest.length ? 1 : !list.length ? 0 : Math.min(0.68, Math.max(0.36, list.length * 0.8 / (list.length * 0.8 + rest.length)));
+    out.push(...flow(b, list, x, y, w, room * share, { max: 28, align: 'left', cols: 4, wordColor: 'accent' }));
+    out.push(...rows(rest.map(imageTile), x, y + room * share + gap, w, room * (1 - share), W * 0.01).map((r) => place(r)));
     return out;
   }
 
   function collage(b, W, H) {
-    const c = content(b), wide = W > H * 1.1, tiles = interleave(c.images.slice(0, 10).map(imageTile), textTiles(c, 3, 3));
-    const out = [], band = tiles.length ? H * (wide ? 0.4 : 0.39) : 0, half = Math.ceil(tiles.length / 2), m = W * 0.035;
+    const c = content(b), wide = W > H * 1.1, tiles = interleave(c.images.map(imageTile), textTiles(c));
+    const out = [], many = tiles.length > 14, half = Math.ceil(tiles.length / 2), m = W * 0.035;
+    const band = tiles.length ? H * (many ? 0.415 : wide ? 0.4 : 0.39) : 0;
     const tilt = [-3.5, 2.5, -1.5, 4, -2.5, 1.5, 3, -4];
     [[tiles.slice(0, half), m], [tiles.slice(half), H - band - m]].forEach(([set, y], side) => {
-      rows(set, m, y, W - m * 2, band, -W * 0.012).forEach((r, i) => {
+      rows(set, m, y, W - m * 2, band, -W * (many ? 0.006 : 0.012)).forEach((r, i) => {
         // one lonely tile should not stretch across the whole board
-        if (r.w > r.h * 1.7) { const w = r.h * 1.5; r.x += (r.w - w) / 2; r.w = w; }
-        out.push(place(r, { rot: tilt[(i + side * 3) % tilt.length], frame: r.t.kind === 'image' ? 'polaroid' : 'square' }));
+        if (r.w > r.h * 2.1) { const w = r.h * 1.8; r.x += (r.w - w) / 2; r.w = w; }
+        out.push(place(r, { rot: tilt[(i + side * 3) % tilt.length] * (many ? 0.7 : 1), frame: r.t.kind === 'image' ? 'polaroid' : 'square' }));
       });
     });
     const space = H - (band + m) * 2;
@@ -557,56 +604,54 @@ dialog { width: min(760px, calc(100vw - 2rem)); max-height: calc(100dvh - 2rem);
   }
 
   function chapters(b, W, H) {
-    const c = content(b), cats = b.categories.slice(0, 8), n = cats.length, m = W * 0.045;
-    const head = H * 0.12, out = [text(b, 'title', '', m, m * 0.8, W - m * 2, head, W * 0.055)];
-    if (!n) return out;
-    const cols = W > H ? (n > 4 ? Math.ceil(n / 2) : n) : (n > 1 ? 2 : 1), rowsN = Math.ceil(n / cols);
-    const most = Math.max(...cats.map((k) => Math.min(3, c.goals.filter((g) => g.catId === k.id).length)));
-    const gap = W * 0.03, cw = (W - m * 2 - gap * (cols - 1)) / cols, top = m * 1.4 + head, ch = (H - top - m - gap * (rowsN - 1)) / rowsN;
-    const pool = c.images.slice(), catOf = (g) => (b.goals.find((q) => q.id === g) || {}).catId;
-    const take = cats.map((k) => { const i = pool.findIndex((p) => catOf(p.goalId) === k.id); return i < 0 ? null : pool.splice(i, 1)[0]; });
-    const loose = pool.filter((p) => !p.goalId);
-    cats.forEach((k, i) => {
-      const last = Math.floor(i / cols) === rowsN - 1, short = last ? (cols - (n - cols * (rowsN - 1))) * (cw + gap) / 2 : 0;
-      const x = m + short + (i % cols) * (cw + gap); let y = top + Math.floor(i / cols) * (ch + gap);
-      const img = take[i] || loose.shift(), goals = c.goals.filter((g) => g.catId === k.id).slice(0, 3);
-      const lh = Math.min(60, ch * 0.14), ih = img ? Math.max(ch * 0.45, ch * 0.95 - lh - most * 64) : 0;
-      if (img) { out.push(make('image', 'image', img.id, x, y, cw, ih)); y += ih + ch * 0.02; }
-      out.push(text(b, 'label', k.id, x, y, cw, lh, 38, { color: 'accent', align: 'left' })); y += lh + ch * 0.01;
-      const room = ch - ih - lh - ch * 0.03, each = Math.min(64, room / Math.max(1, goals.length));
-      goals.forEach((g) => { out.push(text(b, 'goal', g.id, x, y, cw, each * 0.94, 25, { font: 'body', align: 'left', top: true })); y += each; });
+    const c = content(b), cats = b.categories, n = cats.length, m = W * 0.045;
+    if (!n) return gallery(b, W, H);
+    const head = H * 0.11, out = [text(b, 'title', '', m, m * 0.7, W - m * 2, head, W * 0.055)];
+    const catOf = (x) => (b.goals.find((g) => g.id === x.goalId) || {}).catId;
+    const cells = cats.map((k) => ({
+      k, images: c.images.filter((i) => catOf(i) === k.id),
+      items: texts(c.words.filter((w) => catOf(w) === k.id), c.goals.filter((g) => g.catId === k.id))
+    }));
+    // images without a goal go to whichever chapter has the fewest
+    c.images.filter((i) => !catOf(i)).forEach((i) => cells.reduce((p, q) => (q.images.length < p.images.length ? q : p)).images.push(i));
+    const loose = texts(c.words.filter((w) => !catOf(w)), []);
+    const foot = loose.length ? H * Math.min(0.16, 0.06 + 0.02 * loose.length) : 0;
+    const cols = W > H ? (n > 4 ? Math.ceil(n / 2) : n) : (n > 1 ? 2 : 1), rowsN = Math.ceil(n / cols), gap = W * 0.03;
+    const cw = (W - m * 2 - gap * (cols - 1)) / cols, top = m * 1.2 + head, ch = (H - top - m - foot - gap * (rowsN - 1)) / rowsN;
+    const lh = Math.min(56, ch * 0.13), most = Math.max(...cells.map((q) => q.items.length));
+    const textH = Math.min(ch * 0.42, most * 54), ih = ch - lh - textH - ch * 0.04;
+    cells.forEach((q, i) => {
+      const last = Math.floor(i / cols) === rowsN - 1, short = last ? (cols * rowsN - n) * (cw + gap) / 2 : 0;
+      const x = m + short + (i % cols) * (cw + gap); let y = top + Math.floor(i / cols) * (ch + gap), left = ch;
+      if (q.images.length) { out.push(...rows(q.images.map(imageTile), x, y, cw, ih, W * 0.006).map((r) => place(r))); y += ih + ch * 0.02; left -= ih + ch * 0.02; }
+      out.push(text(b, 'label', q.k.id, x, y, cw, lh, 38, { color: 'accent', align: 'left' }));
+      out.push(...flow(b, q.items, x, y + lh + ch * 0.01, cw, Math.min(left - lh - ch * 0.01, q.items.length * 66), { max: 24, word: 1.15, align: 'left', cols: 2, wordColor: 'accent' }));
     });
+    out.push(...flow(b, loose, m, H - m * 0.7 - foot, W - m * 2, foot, { max: 28, wordColor: 'accent' }));
     return out;
   }
 
   function quiet(b, W, H) {
-    const c = content(b), out = [], imgs = c.images.slice(0, W > H ? 5 : 3), [lead, ...more] = c.words;
-    const small = more.slice(0, 3).map((v) => ['word', v.id]).concat(lead ? [] : c.goals.slice(0, 3).map((g) => ['goal', g.id]));
-    out.push(text(b, 'title', '', W * 0.1, H * 0.07, W * 0.8, H * 0.07, lead ? 40 : W * 0.06, { color: 'accent' }));
-    const bodyH = H * (imgs.length ? 0.34 : 0.5);
-    if (lead) out.push(text(b, 'word', lead.id, W * 0.12, H * 0.18, W * 0.76, bodyH, W * (W > H ? 0.07 : 0.1)));
-    if (imgs.length) {
-      const h = H * 0.27, gap = W * 0.025, w = Math.min(h * 0.78, (W * 0.84 - gap * (imgs.length - 1)) / imgs.length);
-      let x = (W - w * imgs.length - gap * (imgs.length - 1)) / 2;
-      imgs.forEach((i) => { out.push(make('image', 'image', i.id, x, H * 0.55, w, h, { frame: 'arch' })); x += w + gap; });
-    }
-    const w = W * 0.84 / Math.max(1, small.length);
-    small.forEach(([k, id], i) => out.push(text(b, k, id, W * 0.08 + w * i + w * 0.06, H * (imgs.length ? 0.85 : 0.72), w * 0.88, H * 0.1, 30, { font: 'body' })));
+    const c = content(b), [lead, ...more] = c.words, small = texts(more, c.goals), n = c.images.length;
+    const out = [text(b, 'title', '', W * 0.1, H * 0.05, W * 0.8, H * 0.07, lead ? 40 : W * 0.06, { color: 'accent' })];
+    const textH = small.length ? H * Math.min(0.32, 0.1 + 0.018 * small.length) : 0, leadH = lead ? H * (n ? 0.22 : 0.4) : 0;
+    let y = H * 0.14;
+    if (lead) { out.push(text(b, 'word', lead.id, W * 0.12, y, W * 0.76, leadH, W * (W > H ? 0.065 : 0.1))); y += leadH + H * 0.02; }
+    const ih = n ? H * 0.95 - y - textH - H * 0.03 : 0;
+    out.push(...arches(c.images, W * 0.06, y, W * 0.88, ih, W * 0.018));
+    out.push(...flow(b, small, W * 0.07, n ? y + ih + H * 0.03 : y, W * 0.86, n ? textH : H * 0.95 - y, { max: 30, word: 1.2 }));
     return out;
   }
 
   function horizon(b, W, H) {
-    const c = content(b), out = [], wide = W > H, imgs = c.images.slice(0, wide ? 6 : 4), m = W * 0.05;
-    const tall = [1, 0.86, 0.94, 0.8, 0.9, 0.84], ih = imgs.length ? H * (wide ? 0.56 : 0.5) : 0, gap = W * 0.018;
-    const w = imgs.length ? Math.min(ih * 0.72, (W - m * 2 - gap * (imgs.length - 1)) / imgs.length) : 0;
-    let x = (W - w * imgs.length - gap * (imgs.length - 1)) / 2;
-    imgs.forEach((i, n) => { const h = ih * tall[n]; out.push(make('image', 'image', i.id, x, m + ih - h, w, h, { frame: 'arch' })); x += w + gap; });
-    let y = m + ih + (ih ? H * 0.035 : 0);
-    const th = H * (ih ? 0.11 : 0.2);
-    out.push(text(b, 'title', '', m, y, W - m * 2, th, W * (wide ? 0.065 : 0.09), { color: 'accent' })); y += th + H * 0.02;
-    const items = interleave(c.words.slice(0, 2).map((v) => ['word', v.id]), c.goals.slice(0, 4).map((g) => ['goal', g.id]));
-    const cols = Math.min(items.length, wide ? 3 : 2) || 1, rowN = Math.ceil(items.length / cols), cw = (W - m * 2) / cols, rh = Math.min(H * 0.14, (H - y - m) / Math.max(1, rowN));
-    items.forEach(([k, id], i) => out.push(text(b, k, id, m + (i % cols) * cw + cw * 0.05, y + Math.floor(i / cols) * rh, cw * 0.9, rh * 0.84, k === 'word' ? 36 : 26, { font: k === 'word' ? 'display' : 'body' })));
+    const c = content(b), wide = W > H, m = W * 0.05, items = texts(c.words, c.goals), n = c.images.length;
+    const textH = items.length ? H * Math.min(0.34, 0.12 + 0.02 * items.length) : 0, th = H * (n ? 0.11 : 0.2), gap = H * 0.025;
+    const ih = n ? H - m * 1.6 - textH - th - gap * 2 : 0;
+    let y = m * 0.9;
+    const out = arches(c.images, m, y, W - m * 2, ih, W * 0.016, true);
+    y += ih + (n ? gap : 0);
+    out.push(text(b, 'title', '', m, y, W - m * 2, th, W * (wide ? 0.065 : 0.09), { color: 'accent' })); y += th + gap;
+    out.push(...flow(b, items, m, y, W - m * 2, n ? textH : H - y - m, { max: 30, wordColor: 'accent' }));
     return out;
   }
 
@@ -633,6 +678,37 @@ dialog { width: min(760px, calc(100vw - 2rem)); max-height: calc(100dvh - 2rem);
   B.refreshLayout = function (b) {
     if (!b.design.started) B.applyTemplate(b, b.design.template, true);
     else if (!b.design.touched) B.applyTemplate(b, b.design.template);
+    else return B.placeNew(b);
+    return 0;
+  };
+
+  /* On a board arranged by hand, add whatever is new without moving anything else.
+     Each item takes the largest clear spot; on a full board, the spot that covers least. Returns how many were added. */
+  B.placeNew = function (b) {
+    const { w: W, h: H } = B.size(b), d = b.design, c = content(b), on = new Set(d.elements.map((e) => e.ref.kind + ':' + e.ref.id));
+    const fresh = c.images.map(imageTile).concat(textTiles(c)).filter((t) => !on.has(t.kind + ':' + t.id));
+    const bounds = (e) => { // the upright box around a rotated element
+      const a = e.rot * Math.PI / 180, w = Math.abs(e.w * Math.cos(a)) + Math.abs(e.h * Math.sin(a)), h = Math.abs(e.w * Math.sin(a)) + Math.abs(e.h * Math.cos(a));
+      return [e.x + (e.w - w) / 2, e.y + (e.h - h) / 2, w, h];
+    };
+    const taken = d.elements.map(bounds), m = W * 0.02, short = Math.min(W, H);
+    fresh.forEach((t) => {
+      let spot = null;
+      for (const k of [0.3, 0.24, 0.19, 0.15]) {
+        const w = short * k * Math.sqrt(t.ar), h = short * k / Math.sqrt(t.ar);
+        let best = null;
+        for (let i = 0; i <= 24; i++) for (let j = 0; j <= 24; j++) {
+          const x = m + (W - w - m * 2) * i / 24, y = m + (H - h - m * 2) * j / 24;
+          const cover = taken.reduce((s, q) => s + Math.max(0, Math.min(x + w + 8, q[0] + q[2]) - Math.max(x - 8, q[0])) * Math.max(0, Math.min(y + h + 8, q[1] + q[3]) - Math.max(y - 8, q[1])), 0);
+          if (!best || cover < best.cover) best = { x, y, w, h, cover };
+        }
+        spot = best;
+        if (!best.cover) break;
+      }
+      taken.push([spot.x, spot.y, spot.w, spot.h]);
+      d.elements.push(place({ t, x: spot.x, y: spot.y, w: spot.w, h: spot.h }));
+    });
+    return fresh.length;
   };
 
   /* Place one library item in the middle of the canvas, each slightly offset from the last. */
@@ -1316,7 +1392,8 @@ dialog { width: min(760px, calc(100vw - 2rem)); max-height: calc(100dvh - 2rem);
       <div class="panel" id="panel"></div>
     </div>`;
   B.views.design.mount = function (b) {
-    B.refreshLayout(b); B.save();
+    const added = B.refreshLayout(b); B.save();
+    if (added) setTimeout(() => B.toast(`${added} new ${added > 1 ? 'items' : 'item'} added to your board`, { label: 'Rearrange to fit', run: () => { if ($('#stage')) rearrange(); } }));
     if (!current()) sel = null;
     tools(); panel(); fitStage();
     $('#layer').addEventListener('pointerdown', startDrag);
@@ -1446,18 +1523,28 @@ dialog { width: min(760px, calc(100vw - 2rem)); max-height: calc(100dvh - 2rem);
     const items = offBoard(b), has = (k) => els().some((e) => e.ref.kind === k);
     return `<div class="row"><button class="btn" data-act="addText">Add text</button><button class="btn" data-act="pickImages">Upload images</button></div>
       <div class="row">${has('title') ? '' : '<button class="chip" data-act="place" data-kind="title">Board title</button>'}${has('time') ? '' : `<button class="chip" data-act="place" data-kind="time">${esc(B.timeframeLabel(b.timeframe))}</button>`}</div>
-      <h2 class="h">Not on your board</h2>
-      ${items.length ? `<div class="tray">${items.map(({ kind, x }) => kind === 'image'
+      <h2 class="h">Taken off the board</h2>
+      ${items.length ? `<button class="btn primary add-all" id="addAll" data-act="addAll">Add everything</button><p class="note">This rearranges the board to fit it all.</p><div class="tray">${items.map(({ kind, x }) => kind === 'image'
         ? `<button class="tray-img" data-act="place" data-kind="image" data-id="${x.id}" aria-label="Place image ${esc(x.name)}"><img src="${B.imageData(x.id)}" alt=""></button>`
-        : `<button class="tray-text" data-act="place" data-kind="${kind}" data-id="${x.id}">${esc(kind === 'goal' ? x.title : x.text)}</button>`).join('')}</div>` : '<p class="note">Everything you collected is on the board.</p>'}`;
+        : `<button class="tray-text" data-act="place" data-kind="${kind}" data-id="${x.id}">${esc(kind === 'goal' ? x.title : x.text)}</button>`).join('')}</div>` : '<p class="note">Nothing. Everything you added is on the board.</p>'}`;
   };
   A.place = (el) => { record(); select(B.addToCanvas(board(), el.dataset.kind, el.dataset.id || '').id, true); commit(); };
+  A.addAll = () => rearrange(true);
+  function rearrange(all) {
+    record(); const b = board(); if (all) b.design.removed = []; B.applyTemplate(b, b.design.template); select(null, true); commit();
+    B.toast('Everything is on your board', { label: 'Undo', run: undoAndFit });
+  }
   A.addText = () => {
     record(); const w = { id: B.uid(), text: 'Your words', kind: 'word', goalId: '' };
     board().words.push(w); select(B.addToCanvas(board(), 'word', w.id).id, true); commit();
     $('#elText').focus(); $('#elText').select();
   };
-  B.placeImages = (images) => { record(); images.forEach((i) => select(B.addToCanvas(board(), 'image', i.id).id, true)); commit(); };
+  B.placeImages = (images) => {
+    const b = board(), all = b.images, arranged = b.design.touched;
+    b.images = all.filter((i) => !images.includes(i)); record(); b.images = all; // so that Undo takes back the upload too
+    if (arranged) B.placeNew(b); else B.applyTemplate(b, b.design.template);
+    select(null, true); commit();
+  };
 
   const swatches = (act, value, none) => `<div class="swatches">${none ? `<button class="chip" id="${act}-none" data-act="${act}" data-value="" aria-pressed="${!value}">None</button>` : ''}${B.ROLES.map((r) => `<button class="swatch" id="${act}-${r}" data-act="${act}" data-value="${r}" aria-pressed="${value === r}" aria-label="${B.ROLE_NAMES[r]}" title="${B.ROLE_NAMES[r]}" style="background:${B.palette(board())[r]}"></button>`).join('')}</div>`;
   const edit = (b) => {
